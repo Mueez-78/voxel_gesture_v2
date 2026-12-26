@@ -17,7 +17,7 @@ from config import AppConfig
 from core.geometry import SceneTransform, tan_half_fov, unproject
 from rendering.camera_controller import SceneController
 from ui.layout import Layout, fit_rect
-from voxel.voxel_engine import VoxelEngine, build_mesh_arrays
+from voxel.voxel_engine import VoxelEngine, brush_shift, build_mesh_arrays
 from voxel.voxel_materials import color_rgb_float
 
 MESH_REBUILD_MIN_INTERVAL = 0.05
@@ -49,13 +49,26 @@ class SceneManager:
 
         self.preview = Entity(parent=self.root, model="cube", color=color.rgba(1, 1, 1, 0.28), scale=1.0, visible=False)
         self.preview_edges = Entity(parent=self.preview, model="wireframe_cube", color=color.rgba(1, 1, 1, 0.9), scale=1.0)
+        # Depth guides: drop line + floor / back-wall "shadows" of the preview cube.  A single
+        # perspective view cannot show depth by itself; these projections let the user read x, y and z.
+        self.guides = Entity(parent=self.root, model=None, color=color.rgba(1, 1, 1, 0.4), visible=False)
+        self._guide_key = None
+        self.show_guides_enabled = cfg.scene.show_guides
+        # The cursor is deliberately NOT a cube: a dot with a ring, so it can never be mistaken for a voxel.
         self.cursor = Entity(model="sphere", color=color.rgba(1, 1, 1, 0.55), scale=0.2, visible=False)
-        self.cursor_ring = Entity(parent=self.cursor, model="circle", color=color.rgba(1, 1, 1, 0.0), scale=1.0, visible=False)
+        self.cursor_ring = Entity(parent=self.cursor, model=self._ring_mesh(), color=color.rgba(1, 1, 1, 0.8), scale=1.0)
 
         self._mesh_version = -1
         self._last_rebuild = 0.0
         self._pose_version = -1
         self._applied_size = engine.grid.half
+
+    @staticmethod
+    def _ring_mesh(segments: int = 40, radius: float = 1.0) -> Mesh:
+        ang = np.linspace(0, 2 * math.pi, segments, endpoint=False)
+        verts = [(radius * math.cos(a), radius * math.sin(a), 0.0) for a in ang]
+        segs = [(i, (i + 1) % segments) for i in range(segments)]
+        return Mesh(vertices=verts, triangles=segs, mode="line", thickness=2, static=True)
 
     # ---------------------------------------------------------------- lens helpers
     @staticmethod
@@ -201,7 +214,18 @@ class SceneManager:
         tan_h, tan_v = self.lens_tans()
         return unproject(wu, wv, depth, tan_h, tan_v)
 
-    def show_cursor(self, world: Optional[np.ndarray], mode: str, active: bool) -> None:
+    def _mode_color(self, mode: str):
+        if mode == "erase":
+            return (0.95, 0.35, 0.38)
+        if mode == "cursor":
+            return (1, 1, 1)
+        return color_rgb_float(self.engine.color_index)
+
+    def show_cursor(self, world: Optional[np.ndarray], mode: str, active: bool, valid: bool = True) -> None:
+        """Dot + ring.  Idle: wide ring.  Drawing: ring closes around the dot and everything turns solid.
+
+        ``valid`` is False while the hand is not actually tracked (the cursor is just bridging a dropout).
+        """
         if world is None:
             self.cursor.visible = False
             return
@@ -209,28 +233,73 @@ class SceneManager:
         self.cursor.position = tuple(world)
         s = 0.16 * float(world[2]) / self.cfg.scene.pivot_depth * 1.0   # constant apparent size at any depth
         self.cursor.scale = max(0.05, s)
-        if mode == "erase":
-            col = (0.95, 0.35, 0.38)
-        elif mode == "cursor":
-            col = (1, 1, 1)
+        col = self._mode_color(mode)
+        if not valid:
+            self.cursor.color = color.rgba(*col, 0.25)
+            self.cursor_ring.color = color.rgba(1.0, 0.7, 0.3, 0.9)      # amber ring = "hand lost"
+            self.cursor_ring.scale = 1.6
+        elif active:
+            self.cursor.color = color.rgba(*col, 1.0)
+            self.cursor_ring.color = color.rgba(*col, 1.0)
+            self.cursor_ring.scale = 0.95
         else:
-            col = color_rgb_float(self.engine.color_index)
-        self.cursor.color = color.rgba(*col, 0.95 if active else 0.55)
+            self.cursor.color = color.rgba(*col, 0.6)
+            self.cursor_ring.color = color.rgba(1, 1, 1, 0.85)
+            self.cursor_ring.scale = 1.5
 
-    def show_preview(self, cell: Optional[Tuple[int, int, int]], mode: str) -> None:
+    def show_preview(self, cell: Optional[Tuple[int, int, int]], mode: str, brush: int = 1) -> None:
+        """Ghost of what the next update will change: the brush cube at the snapped cursor cell."""
         if cell is None or not self.engine.grid.in_bounds(cell):
             self.preview.visible = False
+            self.guides.visible = False
             return
         self.preview.visible = True
-        self.preview.position = cell
-        if mode == "erase":
-            col = (0.95, 0.35, 0.38)
-        elif mode == "cursor":
-            col = (1, 1, 1)
-        else:
-            col = color_rgb_float(self.engine.color_index)
+        shift = brush_shift(brush)
+        self.preview.position = (cell[0] + shift, cell[1] + shift, cell[2] + shift)
+        self.preview.scale = float(brush)
+        col = self._mode_color(mode)
         self.preview.color = color.rgba(*col, 0.30)
         self.preview_edges.color = color.rgba(*col, 1.0)
+        self.update_guides(cell, brush, col)
+
+    def update_guides(self, cell, brush: int, col) -> None:
+        if not self.show_guides_enabled:
+            self.guides.visible = False
+            return
+        key = (tuple(cell), brush, self.engine.grid.half, tuple(col))
+        self.guides.visible = True
+        if key == self._guide_key:
+            return
+        self._guide_key = key
+        h = self.engine.grid.half
+        lo, hi = -h - 0.5, h - 0.5
+        sh = brush_shift(brush)
+        cx, cy, cz = cell[0] + sh, cell[1] + sh, cell[2] + sh
+        r = brush / 2.0
+        v, seg = [], []
+
+        def line(a, b):
+            i = len(v)
+            v.extend([a, b])
+            seg.append((i, i + 1))
+
+        def square(fixed_axis, fixed_val, c1, c2):
+            pts = []
+            for d1, d2 in ((-r, -r), (r, -r), (r, r), (-r, r)):
+                p = [0.0, 0.0, 0.0]
+                p[fixed_axis] = fixed_val
+                a1, a2 = [i for i in range(3) if i != fixed_axis]
+                p[a1], p[a2] = c1 + d1, c2 + d2
+                pts.append(tuple(p))
+            for i in range(4):
+                line(pts[i], pts[(i + 1) % 4])
+
+        square(1, lo, cx, cz)                           # floor shadow
+        line((cx, cy - r, cz), (cx, lo, cz))            # drop line
+        square(2, hi, cx, cy)                           # back wall shadow
+        line((cx, cy, cz + r), (cx, cy, hi))            # depth line
+        self.guides.model = Mesh(vertices=v, triangles=seg, mode="line", thickness=1, static=False)
+        self.guides.color = color.rgba(col[0], col[1], col[2], 0.45)
 
     def destroy(self) -> None:
         from ursina import destroy

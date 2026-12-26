@@ -65,6 +65,13 @@ class GestureConfig:
     # Cursor depth from apparent hand size (see core/geometry.py: depth_from_scale).
     depth_from_hand_size: bool = True
     depth_gain: float = 1.0          # 1.0 maps hand distance 1:1 to scene depth
+    # "hold": depth is frozen while a stroke is being drawn (planar strokes, immune to the palm-size
+    # change a pinch itself causes); "free": depth follows the hand during a stroke; "off": no depth.
+    depth_mode: str = "hold"
+    # Hand-size noise of a few percent is normal; it must not turn into z jitter.  The cursor depth
+    # only moves once the hand distance changes by more than this fraction of the pivot depth.
+    depth_deadband: float = 0.04
+    depth_smoothing_hz: float = 8.0  # low-pass on the depth after the dead band
     # (hand, gesture) -> action.  Strings are validated against gestures.gesture_controller.Action.
     action_map: Dict[Tuple[str, str], str] = field(default_factory=lambda: {
         ("right", "point"): "move_cursor",
@@ -89,6 +96,13 @@ class VoxelConfig:
     max_voxels: int = 20000
     history_limit: int = 300         # undo steps kept
     max_cells_per_update: int = 64   # safety cap on cells filled by one cursor jump
+    brush_size: int = 1              # edge length in cells of the cube a pen/eraser update affects
+    brush_max: int = 5
+    # "connected": fill every cell between two cursor samples (no gaps); "off": only the sampled cell
+    interpolation: str = "connected"
+    # A cursor jump longer than this (cells, in one update) is a tracking glitch, not a movement:
+    # nothing is drawn across it and the pen restarts at the new position once it is stable.
+    max_jump_cells: int = 10
 
 
 @dataclass
@@ -98,7 +112,8 @@ class SceneConfig:
     zoom_min: float = 0.4
     zoom_max: float = 3.0
     zoom_step: float = 1.1
-    cursor_smoothing_hz: float = 18.0   # exponential smoothing rate for the visual cursor
+    cursor_smoothing_hz: float = 14.0   # exponential smoothing rate of the cursor (0 = off); drawing uses it too
+    show_guides: bool = True            # depth guides (drop line and wall/floor shadows) around the preview
     video_opacity: float = 0.85
     video_depth: float = 60.0        # background plane distance (beyond any voxel)
     mouse_orbit_deg_per_px: float = 0.35
@@ -106,8 +121,9 @@ class SceneConfig:
 
 @dataclass
 class UIConfig:
-    window_width: int = 1360
-    window_height: int = 820
+    window_width: int = 1536
+    window_height: int = 800
+    fit_to_screen: bool = True      # shrink the default window so it fits small desktops
     title: str = "VOXEL GESTURE"
     show_properties: bool = True
 

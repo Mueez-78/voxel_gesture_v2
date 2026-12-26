@@ -54,3 +54,15 @@ def fit_rect(content_aspect: float, region: Rect) -> Rect:
     nh = w / content_aspect
     cy = (y0 + y1) / 2
     return (x0, cy - nh / 2, x1, cy + nh / 2)
+
+
+def fit_window_size(width: int, height: int, screen_w: int, screen_h: int,
+                    margin_x: int = 40, margin_y: int = 110) -> Tuple[int, int]:
+    """Shrink ``width x height`` (keeping its aspect ratio) to fit a ``screen_w x screen_h`` desktop.
+
+    The margins leave room for the OS title bar and task bar.  Never enlarges the window.
+    """
+    k = min(1.0, (screen_w - margin_x) / width, (screen_h - margin_y) / height)
+    if k >= 1.0:
+        return width, height
+    return max(640, int(width * k)), max(400, int(height * k))

@@ -38,7 +38,7 @@ class HUD:
                                        "Show / hide properties panel (P)")
         self.chips = {}
         x = x1 - 0.085
-        for key, width in (("fps", 0.115), ("hands", 0.13), ("camera", 0.34)):
+        for key, width in (("fps", 0.115), ("hands", 0.13), ("camera", 0.34), ("state", 0.16)):
             dot = Entity(parent=camera.ui, model="circle", position=(x - width + 0.008, cy, 0.0), scale=0.011,
                          color=hexc(theme.TEXT_FAINT))
             self.top.add(dot)
@@ -77,8 +77,12 @@ class HUD:
         self._chip("camera", s["camera_text"], cam_col)
         self._chip("hands", s["hands_text"], theme.OK if s["hands"] else theme.TEXT_FAINT)
         self._chip("fps", f"{s['ui_fps']:.0f} FPS", theme.OK if s["ui_fps"] >= 30 else theme.WARN)
-        self.status_text.text = (f"Mode  {s['tool_label']}      Hand  {s['active_hand']}      "
-                                 f"Gesture  {s['gesture_label']}")
+        st = s["draw_state"]
+        self._chip("state", st.upper(), {"Drawing": theme.ACCENT, "Painting": theme.ACCENT, "Erasing": theme.ERROR,
+                                         "Rotating": theme.ACCENT, "Hand lost": theme.WARN,
+                                         "Ready": theme.TEXT_MUTED}.get(st, theme.TEXT_FAINT))
+        self.status_text.text = (f"Mode  {s['tool_label']}      Brush  {s['brush']}      Depth  {s['depth_text']}      "
+                                 f"Hand  {s['active_hand']}      Gesture  {s['gesture_label']}")
         self.perf_text.text = s["perf_text"]
         now = time.monotonic()
         show = now < self._toast_until

@@ -229,12 +229,14 @@ def test_duplicate_hand_labels_are_arbitrated_by_score():
 def test_depth_from_hand_size_closer_hand_moves_cursor_toward_camera():
     c = GestureController(GestureConfig())
     far = drive(c, [[("right", point(size=0.2))]] * 3)[-1]
-    near = drive(c, [[("right", point(size=0.3))]] * 3, t0=1.0)[-1]
+    near = drive(c, [[("right", point(size=0.3))]] * 90, t0=1.0)[-1]        # 3 s: the depth low-pass has settled
     assert far.depth_offset == pytest.approx(0.0, abs=1e-6)         # first size is the reference
     assert near.depth_offset < 0                                    # larger apparent hand = closer = smaller z
-    assert near.depth_offset == pytest.approx((0.2 / 0.3 - 1) * 14.0, rel=0.05)
+    # the dead band is subtracted from the raw estimate (it follows the hand at a distance of one dead band)
+    raw = (0.2 / 0.3 - 1) * 14.0
+    assert near.depth_offset == pytest.approx(raw + GestureConfig().depth_deadband * 14.0, rel=0.05)
     c.recenter_depth()
-    again = drive(c, [[("right", point(size=0.3))]] * 3, t0=2.0)[-1]
+    again = drive(c, [[("right", point(size=0.3))]] * 3, t0=5.0)[-1]
     assert again.depth_offset == pytest.approx(0.0, abs=1e-6)
 
 

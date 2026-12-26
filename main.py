@@ -25,7 +25,7 @@ def parse_args(argv=None) -> argparse.Namespace:
     p.add_argument("--no-mirror", action="store_true", help="do not mirror the camera image")
     p.add_argument("--no-tracking", action="store_true", help="show video but skip hand tracking")
     p.add_argument("--model", metavar="PATH", help="path to hand_landmarker.task")
-    p.add_argument("--size", metavar="WxH", help="window size, e.g. 1360x820")
+    p.add_argument("--size", metavar="WxH", help="window size, e.g. 1536x800")
     return p.parse_args(argv)
 
 
@@ -42,7 +42,7 @@ def build_config(args: argparse.Namespace) -> AppConfig:
             w, h = (int(v) for v in args.size.lower().split("x"))
             cfg.ui.window_width, cfg.ui.window_height = w, h
         except ValueError:
-            raise SystemExit(f"--size must look like 1360x820, got {args.size!r}")
+            raise SystemExit(f"--size must look like 1536x800, got {args.size!r}")
     return cfg
 
 

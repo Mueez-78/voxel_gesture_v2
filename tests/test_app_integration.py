@@ -56,6 +56,13 @@ def reset(app):
     app._out = type(app._out)()
     app._hand_cursor_world = None
     app.controller.reset()
+    app.scene.set_video_visible(True)           # tests that hide the feed must not leak that into the next one
+    app.scene.show_guides_enabled = True
+    app.cfg.gesture.depth_mode, app.cfg.gesture.depth_from_hand_size = "hold", True
+    app.engine.set_brush(1)
+    app.engine.interpolation = "connected"
+    app.cfg.scene.cursor_smoothing_hz = 14.0
+    app.engine.break_path()
     pump(app, 0.15)
     yield
 
@@ -83,6 +90,24 @@ def feed(app, hands, results=2, timeout=5.0):
             return
         time.sleep(0.002)
     raise AssertionError("tracking pipeline produced no new results")
+
+
+def feed_until(app, hands, cond, timeout=5.0, settle=2):
+    """Show ``hands`` and step until ``cond()`` holds (then ``settle`` more results); fail on timeout.
+
+    Waiting for the *effect* is more robust than counting frames: smoothing and debouncing legitimately
+    need a variable number of frames to confirm a pinch.
+    """
+    HANDS[:] = list(hands)
+    t0 = time.monotonic()
+    while time.monotonic() - t0 < timeout:
+        app.ursina.step()
+        if cond():
+            break
+        time.sleep(0.002)
+    else:
+        raise AssertionError("condition not reached within %.1fs" % timeout)
+    feed(app, hands, results=settle)
 
 
 def screenshot(app):
@@ -136,6 +161,8 @@ def test_lens_fov_is_horizontal_and_projection_matches_a_rendered_marker(app):
 
 # ------------------------------------------------------------------ cursor alignment (the audit's depth bug)
 def test_cursor_is_rendered_under_the_fingertip(app):
+    app.scene.show_guides_enabled = False          # guide lines are drawn in the same colour; keep the pixel search clean
+    app.scene.guides.visible = False
     app.scene.set_video_visible(False)
     HANDS[:] = [("right", pointing_at(0.7, 0.4))]
     pump(app, 1.2)                                                     # let smoothing converge
@@ -155,6 +182,7 @@ def test_cursor_is_rendered_under_the_fingertip(app):
     wu, wv = app.scene.video_uv_to_window_uv(lm[0], lm[1])
     assert (cx / W, cy / H) == pytest.approx((wu, wv), abs=0.012)
     app.scene.set_video_visible(True)
+    app.scene.show_guides_enabled = True
 
 
 def test_depth_change_moves_cursor_along_the_ray_not_sideways(app):
@@ -171,7 +199,9 @@ def test_depth_change_moves_cursor_along_the_ray_not_sideways(app):
         results.append((app._cursor_world.copy(), want))
     (far, want_far), (near, want_near) = results
     assert near[2] < far[2] - 1.0                                        # larger hand -> cursor nearer the camera
-    assert near[2] == pytest.approx(app.cfg.scene.pivot_depth + (0.2 / 0.3 - 1) * app.cfg.scene.pivot_depth, abs=0.15)
+    # raw offset (0.2/0.3 - 1) * 14 = -4.67 is clamped to the grid's own half depth, then the dead band is added back
+    rng = app._depth_range()
+    assert near[2] == pytest.approx(app.cfg.scene.pivot_depth - rng + app.cfg.gesture.depth_deadband * app.cfg.scene.pivot_depth, abs=0.15)
     assert project(far, tan_h, tan_v) == pytest.approx(want_far, abs=3e-3)      # both depths stay under the fingertip
     assert project(near, tan_h, tan_v) == pytest.approx(want_near, abs=3e-3)
 
@@ -186,7 +216,7 @@ def test_pinch_sweep_draws_snapped_continuous_voxels(app):
     assert all(isinstance(i, int) for c in cells for i in c)             # snapped to integer cells
     xs = [c[0] for c in cells]
     assert max(xs) - min(xs) >= 8, cells                                        # the sweep really travelled
-    assert len({c[2] for c in cells}) == 1                               # constant hand distance -> one depth layer
+    assert len({c[2] for c in cells}) == 1, (cells, app._out.depth_offset, app._out.depth_held, app.controller._ref_scale, app.cfg.gesture.depth_mode)   # constant hand distance -> one depth layer
     assert max(c[1] for c in cells) - min(c[1] for c in cells) <= 1      # horizontal sweep (+-1 cell while the pinch point settles)
     # continuity: every cell has a face-neighbour (no isolated fragments, no gaps) and the set is one connected component
     s = set(cells)
@@ -264,7 +294,7 @@ def test_voxel_front_face_renders_in_its_palette_colour_at_the_projected_positio
     img = screenshot(app)
     H, W = img.shape[:2]
     r, g, b = px(img, wu * W, wv * H)
-    assert r > 0.35 and g < 0.2 and b < 0.2, (r, g, b)                  # red front face visible (winding/culling correct)
+    assert r > 0.6 and g < 0.3 and b < 0.3, (r, g, b)                   # red front face visible (winding/culling correct)
     app.scene.set_video_visible(True)
 
 
@@ -348,7 +378,10 @@ def test_properties_panel_controls(app):
     for _ in range(3):
         click(c["sens"]); names.append(app._sensitivity_name())
     assert sorted(names) == ["High", "Low", "Normal"] and app.cfg.gesture.pinch_on < app.cfg.gesture.pinch_off
-    d = app.cfg.gesture.depth_from_hand_size; click(c["depth"]); assert app.cfg.gesture.depth_from_hand_size is (not d); click(c["depth"])
+    modes = []
+    for _ in range(3):
+        click(c["depth"]); modes.append((app.cfg.gesture.depth_mode, app.cfg.gesture.depth_from_hand_size))
+    assert modes == [("free", True), ("off", False), ("hold", True)]           # Hold -> Free -> Off -> Hold
     click(c["recenter"]); assert app.controller._ref_scale is None
     click(c["handed"])
     assert app.controller.action_for("left", __import__("gestures.gesture_state", fromlist=["Gesture"]).Gesture.PINCH).value == "draw"
@@ -388,6 +421,137 @@ def test_keyboard_shortcuts(app):
     assert app.engine.count == 1
     held_keys["control"] = 0
     app.scene_ctl.orbit(30, 30); app.on_input("home"); assert app.scene_ctl.transform.yaw == 0
+
+
+# ------------------------------------------------------------------ real-world drawing refinements
+def test_dropout_mid_stroke_then_reappearing_far_away_draws_no_connecting_line(app):
+    feed(app, [("right", pointing_at(0.30, 0.5))], results=6)
+    feed_until(app, [("right", pinch_at(0.30, 0.5))], lambda: app.engine.count >= 1)
+    n_before = app.engine.count
+    assert n_before >= 1
+    feed(app, [], results=3)                                              # hand lost for ~0.1 s (inside the grace period)
+    assert app.draw_state == "Hand lost"
+    assert app.engine.count == n_before                                  # the bridged cursor drew nothing
+    n_gap = app.engine.count
+    feed_until(app, [("right", pinch_at(0.60, 0.5))], lambda: app.engine.count > n_gap)   # reappears 30 % of the frame away, still pinching
+    feed(app, [("right", open_palm(center=(0.60, 0.5), aspect=ASPECT))], results=8)
+    xs = sorted({c[0] for c, _ in app.engine.grid.cells()})
+    assert len(xs) < 6, xs                                               # two small blobs, not a ~12-cell line between them
+    assert max(xs) - min(xs) > 6                                         # ... and they really are far apart
+
+
+def test_preview_cell_is_where_the_first_voxel_lands(app):
+    feed(app, [("right", pointing_at(0.45, 0.45))], results=8)
+    pre = tuple(round(v) for v in app.scene.preview.position)
+    feed_until(app, [("right", pinch_at(0.45, 0.45))], lambda: app.engine.count >= 1, settle=0)
+    cells = [c for c, _ in app.engine.grid.cells()]
+    assert cells, "nothing was drawn"
+    assert max(abs(a - b) for c in cells for a, b in zip(c, pre)) <= 1    # within one cell of the preview shown beforehand
+
+
+def test_brush_size_controls_footprint_preview_and_voxel_count(app):
+    app.on_input("]"); app.on_input("]")
+    assert app.engine.brush_size == 3
+    feed(app, [("right", pointing_at(0.5, 0.5))], results=8)
+    assert app.scene.preview.scale_x == 3 and app.scene.preview.visible          # the preview shows the real footprint
+    feed(app, [("right", pinch_at(0.5, 0.5))], results=8)             # smoothing + debounce need a few frames to confirm
+    feed(app, [("right", open_palm(center=(0.5, 0.5), aspect=ASPECT))], results=8)
+    assert app.engine.count == 27                                         # one 3x3x3 brush footprint, no duplicates
+    app.on_input("["); app.on_input("["); app.on_input("[")
+    assert app.engine.brush_size == 1                                     # clamped
+    for _ in range(9):
+        app.on_input("]")
+    assert app.engine.brush_size == app.cfg.voxel.brush_max
+    app.engine.set_brush(1)
+
+
+def test_draw_state_feedback_follows_the_gesture(app):
+    feed(app, [], results=4)
+    assert app.snapshot()["draw_state"] in ("Idle", "Ready")
+    feed(app, [("right", pointing_at(0.5, 0.5))], results=6)
+    assert app.draw_state == "Ready"
+    feed(app, [("right", pinch_at(0.5, 0.5))], results=8)
+    assert app.draw_state == "Drawing"
+    pump(app, 0.2)
+    assert app.hud.chips["state"][1].text == "DRAWING"
+    feed(app, [("right", open_palm(center=(0.5, 0.5), aspect=ASPECT))], results=8)
+    assert app.draw_state == "Ready" and app.hud.chips["state"][1].text == "READY"
+    app.set_tool(Tool.ERASER)
+    feed(app, [("right", pinch_at(0.5, 0.5))], results=8)
+    assert app.draw_state == "Erasing"
+    feed(app, [("right", open_palm(center=(0.5, 0.5), aspect=ASPECT))], results=8)
+
+
+def test_cursor_ring_is_distinct_from_a_voxel_and_changes_when_drawing_starts(app):
+    feed(app, [("right", pointing_at(0.5, 0.5))], results=8)
+    idle_scale, idle_alpha = app.scene.cursor_ring.scale_x, app.scene.cursor.color.a
+    feed_until(app, [("right", pinch_at(0.5, 0.5))], lambda: app.draw_state == "Drawing")
+    assert app.scene.cursor_ring.scale_x < idle_scale                    # the ring closes on the dot
+    assert app.scene.cursor.color.a > idle_alpha                         # and everything turns opaque
+    assert app.scene.cursor.model.name != "cube"                         # never cube-shaped like a voxel
+    feed(app, [], results=3)
+    assert app.scene.cursor_ring.scale_x > idle_scale                    # amber, widened ring: the hand is lost
+
+
+def test_depth_guides_follow_the_preview_and_can_be_hidden(app):
+    feed(app, [("right", pointing_at(0.4, 0.4))], results=8)
+    assert app.scene.guides.visible and app.scene.guides.model is not None
+    assert len(app.scene.guides.model.vertices) == 2 * 4 * 2 + 2 * 2   # floor + back-wall squares, drop line + depth line
+    app.toggle_guides(); pump(app, 0.1)
+    assert not app.scene.guides.visible and app.snapshot()["guides"] is False
+    app.on_input("u"); pump(app, 0.1)
+    assert app.scene.guides.visible and app.snapshot()["guides"] is True
+
+
+def test_stabilise_and_interpolation_controls(app):
+    seen = []
+    for _ in range(4):
+        click(app.props.ctrl["stabilise"]); seen.append((app._stabilise_name(), app.cfg.scene.cursor_smoothing_hz))
+    assert sorted(n for n, _ in seen) == ["High", "Low", "Medium", "Off"]    # one full cycle visits every preset
+    for _ in range(4):
+        click(app.props.ctrl["stabilise"])
+        if app._stabilise_name() == "Medium":
+            break
+    assert app.cfg.scene.cursor_smoothing_hz == 14.0
+    click(app.props.ctrl["interp"]); assert app.engine.interpolation == "off" and app.snapshot()["interpolation"] == "Off"
+    click(app.props.ctrl["interp"]); assert app.engine.interpolation == "connected"
+    click(app.props.ctrl["brush"].plus); pump(app, 0.05)
+    assert app.engine.brush_size == 2 and app.props.ctrl["brush"].value.text == "2"
+    click(app.props.ctrl["brush"].minus); assert app.engine.brush_size == 1
+
+
+def test_stabilisation_smooths_the_cursor_that_drives_drawing(app):
+    app.cfg.scene.cursor_smoothing_hz = 0.0                              # off: the cursor is exactly the target
+    feed(app, [("right", pointing_at(0.40, 0.5))], results=8)
+    a = app._cursor_world.copy()
+    HANDS[:] = [("right", pointing_at(0.60, 0.5))]
+    app.ursina.step(); app.ursina.step()
+    jump_off = float(np.linalg.norm(app._cursor_world - a))
+    feed(app, [("right", pointing_at(0.40, 0.5))], results=8)
+    app.cfg.scene.cursor_smoothing_hz = 7.0                              # High stabilisation
+    a = app._cursor_world.copy()
+    HANDS[:] = [("right", pointing_at(0.60, 0.5))]
+    app.ursina.step(); app.ursina.step()
+    jump_high = float(np.linalg.norm(app._cursor_world - a))
+    app.cfg.scene.cursor_smoothing_hz = 14.0
+    assert jump_high < jump_off                                          # smoothing really slows the cursor
+
+
+def test_properties_panel_fits_the_window_with_all_new_controls(app):
+    assert app.props.bottom_y > app.layout.right[1] + 0.005             # lowest control stays above the status bar
+    for key in ("brush", "size", "stabilise", "interp", "guides", "depth", "grid", "zoom", "overlay", "skeleton",
+                "smooth", "sens", "recenter", "handed", "reset", "clear"):
+        assert key in app.props.ctrl, key
+
+
+def test_skeleton_overlay_is_drawn_on_a_copy_and_is_neutral(app):
+    HANDS[:] = [("right", open_palm(center=(0.5, 0.5), aspect=ASPECT))]
+    app.skeleton = True
+    pump(app, 0.5)
+    frame, _ = app.camera_mgr.slot.get_if_newer(0)
+    sat = frame.image.astype(int).max(axis=2) - frame.image.astype(int).min(axis=2)
+    assert sat.max() <= 255                                              # shared buffer untouched (green fake source only)
+    assert not np.any((frame.image[:, :, 2] > 200) & (frame.image[:, :, 0] > 200))
 
 
 # ------------------------------------------------------------------ failure handling

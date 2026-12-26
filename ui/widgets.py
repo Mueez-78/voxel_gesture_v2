@@ -104,8 +104,8 @@ class Stepper:
 
     def __init__(self, g: Group, x0: float, y: float, width: float, on_minus: Callable, on_plus: Callable):
         bw = 0.032
-        self.minus = TextButton(g, "-", x0 + bw / 2, y, bw, 0.03, on_minus, size=0.8)
-        self.plus = TextButton(g, "+", x0 + width - bw / 2, y, bw, 0.03, on_plus, size=0.8)
+        self.minus = TextButton(g, "-", x0 + bw / 2, y, bw, 0.028, on_minus, size=0.8)
+        self.plus = TextButton(g, "+", x0 + width - bw / 2, y, bw, 0.028, on_plus, size=0.8)
         self.value = label(g, "", x0 + width / 2, y, theme.FONT, theme.TEXT, "center")
 
     def set(self, text: str) -> None:

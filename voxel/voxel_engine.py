@@ -66,17 +66,40 @@ def traverse_cells(p0, p1, max_cells: int = 64) -> List[Cell]:
     return cells
 
 
+def brush_offsets(size: int) -> List[Cell]:
+    """Cell offsets of a ``size``-edged cube brush around the cursor cell.
+
+    Odd sizes are centred; even sizes extend one cell further toward -x/-y/-z (the cube's centre is
+    then half a cell off the cursor cell, see :func:`brush_shift`).
+    """
+    size = max(1, int(size))
+    r = range(-(size // 2), size - size // 2)
+    return [(x, y, z) for x in r for y in r for z in r]
+
+
+def brush_shift(size: int) -> float:
+    """Offset of the brush cube's centre from the cursor cell centre (cells, per axis)."""
+    size = max(1, int(size))
+    return (size - 1) / 2.0 - (size // 2)
+
+
 class VoxelEngine:
     """Owns the grid, history and the current tool/colour."""
 
     def __init__(self, half_extent: int = 16, max_voxels: int = 20000,
-                 history_limit: int = 300, max_cells_per_update: int = 64):
+                 history_limit: int = 300, max_cells_per_update: int = 64,
+                 brush_size: int = 1, interpolation: str = "connected", max_jump_cells: float = 10):
         self.grid = VoxelGrid(half_extent)
         self.manager = VoxelManager(self.grid, max_voxels, history_limit)
         self.tool = Tool.DRAW
         self.color_index = DEFAULT_COLOR_INDEX
         self.grid_visible = True
         self.max_cells_per_update = max_cells_per_update
+        self.brush_size = max(1, int(brush_size))
+        self.interpolation = interpolation          # "connected" | "off"
+        self.max_jump_cells = max_jump_cells
+        self.jumps_rejected = 0                     # cursor jumps treated as tracking glitches (diagnostics)
+        self._pending: Optional[np.ndarray] = None  # position of a rejected jump, awaiting confirmation
         self._last: Optional[np.ndarray] = None   # last continuous cell position of the pen
 
     # -- colour ----------------------------------------------------------
@@ -97,6 +120,34 @@ class VoxelEngine:
     def begin_stroke(self) -> None:
         self.manager.begin_stroke()
         self._last = None
+        self._pending = None
+
+    def break_path(self) -> None:
+        """Lift the pen without ending the stroke: the next position starts a new, unconnected segment.
+
+        Used after a tracking dropout so a line is not drawn from where the hand disappeared to where it
+        reappeared.  The stroke (and its undo step) stays open.
+        """
+        self._last = None
+        self._pending = None
+
+    def set_brush(self, size: int, maximum: int = 5) -> int:
+        self.brush_size = int(min(max(1, size), maximum))
+        return self.brush_size
+
+    def _apply(self, cells, mode: Tool) -> int:
+        offs = brush_offsets(self.brush_size)
+        changed = 0
+        for c in cells:
+            for o in offs:
+                cc = (c[0] + o[0], c[1] + o[1], c[2] + o[2])
+                if mode is Tool.DRAW:
+                    changed += self.manager.place(cc, self.color_index)
+                elif mode is Tool.ERASER:
+                    changed += self.manager.erase(cc)
+                elif mode is Tool.CURSOR:
+                    changed += self.manager.recolor(cc, self.color_index)
+        return changed
 
     def stroke_to(self, local_pos, mode: Optional[Tool] = None) -> int:
         """Advance the pen to ``local_pos`` (continuous cell coords). Returns #cells changed."""
@@ -106,21 +157,29 @@ class VoxelEngine:
             self.manager.begin_stroke()
         if self._last is None:
             cells = [VoxelGrid.snap(p)]
+        elif self.interpolation == "off":
+            cells = [VoxelGrid.snap(p)]
         else:
+            jump = float(np.max(np.abs(p - self._last)))
+            if self.max_jump_cells and jump > self.max_jump_cells:
+                # A single-update leap this large is a tracking glitch (or the hand re-entering the frame).
+                # Draw nothing across it.  If the next sample stays near the new place it was real, and the
+                # pen restarts there; if it snaps back, the glitch cost nothing.
+                if self._pending is not None and float(np.max(np.abs(p - self._pending))) <= self.max_jump_cells:
+                    self._pending = None
+                    self._last = p
+                    return self._apply([VoxelGrid.snap(p)], mode)
+                self._pending = p
+                self.jumps_rejected += 1
+                return 0
             cells = traverse_cells(self._last, p, self.max_cells_per_update)
+        self._pending = None
         self._last = p
-        changed = 0
-        for c in cells:
-            if mode is Tool.DRAW:
-                changed += self.manager.place(c, self.color_index)
-            elif mode is Tool.ERASER:
-                changed += self.manager.erase(c)
-            elif mode is Tool.CURSOR:
-                changed += self.manager.recolor(c, self.color_index)
-        return changed
+        return self._apply(cells, mode)
 
     def end_stroke(self) -> bool:
         self._last = None
+        self._pending = None
         return self.manager.end_stroke()
 
     # -- convenience passthroughs -------------------------------------------
