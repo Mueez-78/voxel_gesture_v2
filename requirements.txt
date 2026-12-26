@@ -1,0 +1,9 @@
+# Runtime
+ursina>=8.3,<9
+mediapipe>=0.10.14
+opencv-python>=4.8
+numpy>=1.26
+Pillow>=10
+
+# Tests (the suite needs no webcam; test_app_integration.py additionally needs a display)
+pytest>=8
