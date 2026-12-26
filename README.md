@@ -13,7 +13,10 @@ modular application. See `PROJECT_AUDIT_REPORT.md` for the audit that motivated 
 - 9 colours, new voxels take the selected colour, existing voxels keep theirs
 - Undo / redo (a whole stroke or clear is one step), clear with confirmation, grid toggle, voxel counter
 - Cursor lands exactly under your fingertip at every depth (the audit's depth mismatch is fixed, see below)
-- Placement preview, rotation / zoom / pan, mouse and keyboard fallback for every action
+- Placement preview with the real brush footprint, depth guides (floor and back-wall shadows plus drop/depth lines), a dot-and-ring
+  cursor that cannot be mistaken for a voxel, and a DRAWING / READY / ERASING / HAND LOST state chip
+- Brush size 1-5 cells, cursor stabilisation (Off / Low / Medium / High), optional interpolation, depth modes (Hold / Free / Off)
+- Rotation / zoom / pan, mouse and keyboard fallback for every action
 - Threaded capture and tracking; the render thread never waits on the camera or on MediaPipe
 - Webcam or local video file; the source layer is pluggable so other sources can be added later
 - Camera loss, missing model and MediaPipe errors are shown in the UI instead of crashing or looping
@@ -105,7 +108,7 @@ python main.py --video clip.mp4     # local video file
 python main.py --video clip.mp4 --loop
 python main.py --no-camera          # mouse and keyboard only
 python main.py --no-mirror          # do not mirror the image
-python main.py --size 1360x820      # window size
+python main.py --size 1536x800      # window size
 ```
 
 Web URLs are intentionally not supported: `--video https://...` shows a "not supported, use a local file" notice in the app (mouse editing still works). The source registry
@@ -128,8 +131,22 @@ Defaults (right-handed). All are rebindable in `config.GestureConfig.action_map`
 | Left  | Two fingers (hold) | Cycle colour                                        |
 
 Pinch is measured against palm size, so it works at any distance. It uses separate on/off thresholds (0.30 / 0.48
-by default; Low/Normal/High sensitivity in the panel) to avoid flicker. Moving the hand closer or farther moves
-the cursor in depth.
+by default; Low/Normal/High sensitivity in the panel) to avoid flicker.
+
+### Depth, stabilisation and stroke safety
+
+- **Depth** comes from apparent hand size and is noisy (a few percent of jitter is normal). Three modes (panel > Depth):
+  *Hold* (default) freezes depth for the length of a stroke, so a stroke is planar and the pinch itself cannot move it in z;
+  *Free* lets depth follow the hand during a stroke; *Off* ignores hand size. In Hold and Free the depth ignores changes
+  smaller than 4 % of the hand distance (a dead band) and is low-passed, so the cursor never steps. Depth is limited to the
+  grid's own half-depth, so the pen cannot leave the drawing volume. Press `C` to recentre the depth origin.
+- **Stabilise** (Off / Low / Medium / High) sets how strongly the cursor that drives drawing is smoothed.
+- **Interpolate**: *Connected* (default) fills every cell between two samples so a fast stroke has no gaps; *Off* places only
+  the sampled cells.
+- **Tracking loss**: while the hand is lost the cursor turns into an amber ring and nothing is drawn; when the hand returns the
+  pen restarts at its new position (no line is drawn across the gap). A one-update cursor leap of more than 10 cells is treated
+  as a tracking glitch and ignored.
+- **Brush** 1-5 sets the edge length (in cells) of the cube each update affects. It is not the same as voxel size.
 
 ## Mouse and keyboard
 
@@ -142,6 +159,7 @@ the cursor in depth.
 | W / S            | Mouse depth                     | C                | Recentre hand depth   |
 | Ctrl+Z           | Undo                            | Ctrl+Y, Ctrl+Shift+Z | Redo              |
 | X (twice)        | Clear all (undoable)            | Home / 0         | Reset view            |
+| [ / ]            | Brush size - / +                | U                | Toggle depth guides   |
 | Esc              | Quit                            |                  |                       |
 
 ## Tests
@@ -175,7 +193,9 @@ logic is tested on synthetic kinematic hands from `tests/hand_factory.py`; no re
 
 ## Limitations
 
-- Webcam, display and real-hand behaviour have **not** been verified on real hardware. All development ran in
+- Webcam, display and real-hand behaviour have **not** been verified on real hardware. The depth dead band, the stabilisation
+  presets, the 10-cell glitch limit and the default voxel size were chosen from measured noise models and synthetic hands,
+  not from recordings of real use. All development ran in
   a headless container with software rendering and synthetic hands. Detection quality, gesture thresholds and
   latency on a real camera still need tuning by someone holding a webcam.
 - Depth comes from apparent hand size, so it is relative and noisy; it is not a metric depth measurement.

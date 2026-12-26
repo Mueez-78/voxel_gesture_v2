@@ -119,6 +119,7 @@ def test_engine_draw_stroke_is_continuous_and_one_undo():
 
 def test_engine_fast_cursor_jump_leaves_no_gap():
     e = eng()
+    e.max_jump_cells = 0                    # glitch rejection off: a deliberate huge jump is still gap-free
     e.begin_stroke()
     e.stroke_to((-8, -8, 0)); e.stroke_to((7.4, 6.6, 0))       # one frame, huge jump
     e.end_stroke()

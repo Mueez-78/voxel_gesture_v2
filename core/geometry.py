@@ -122,3 +122,44 @@ class SceneTransform:
     def world_to_local(self, world_pos) -> Vec:
         """World point -> continuous cell coordinates (not yet snapped)."""
         return self.rotation().T @ (np.asarray(world_pos, dtype=float) - self.pivot) / self.scale
+
+
+class DepthFilter:
+    """Dead band + low-pass for the hand-size depth estimate.
+
+    Apparent palm size is a noisy proxy for distance: a few percent of jitter is normal and, scaled by
+    the pivot depth, becomes one or two cells of z movement, which thickens every stroke.  The dead band
+    (a "backlash" filter) ignores any change smaller than ``deadband`` around the held value and, once
+    exceeded, follows the input at a distance of ``deadband`` so there is no step.  The low-pass then
+    smooths the transition so the cursor never jumps when the hand moves in depth.
+    """
+
+    def __init__(self, deadband: float = 0.0, smoothing_hz: float = 0.0):
+        self.deadband = float(deadband)
+        self.smoothing_hz = float(smoothing_hz)
+        self.held: float | None = None       # output of the dead band
+        self.value = 0.0                     # low-passed output
+        self._t: float | None = None
+
+    def reset(self) -> None:
+        self.held = None
+        self.value = 0.0
+        self._t = None
+
+    def update(self, x: float, now: float) -> float:
+        if self.held is None:
+            self.held = self.value = float(x)
+        else:
+            d = x - self.held
+            if d > self.deadband:
+                self.held = x - self.deadband
+            elif d < -self.deadband:
+                self.held = x + self.deadband
+        dt = 0.0 if self._t is None else max(0.0, now - self._t)
+        self._t = now
+        if self.smoothing_hz <= 0 or dt <= 0:
+            self.value = self.held if self.smoothing_hz <= 0 else self.value
+        else:
+            a = 1.0 - math.exp(-self.smoothing_hz * dt)
+            self.value += a * (self.held - self.value)
+        return self.value

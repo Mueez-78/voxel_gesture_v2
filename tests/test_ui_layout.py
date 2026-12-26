@@ -46,3 +46,12 @@ def test_every_toolbar_icon_renders_non_empty():
     assert {"cursor", "draw", "eraser", "rotate", "grid", "undo", "redo", "settings"} <= set(icon_names())
     with pytest.raises(KeyError):
         make_icon("nope")
+
+
+def test_long_camera_descriptions_are_clipped_for_the_top_bar():
+    pytest.importorskip("ursina")
+    from core.application import _shorten
+    assert _shorten("Webcam 0", 20) == "Webcam 0"
+    long = "Video file 019161d2-Recording_2026-12-26_205332.mp4"
+    out = _shorten(long, 20)
+    assert len(out) == 20 and out.endswith("...")

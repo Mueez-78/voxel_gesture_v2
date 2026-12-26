@@ -27,7 +27,7 @@ from rendering.camera_controller import SceneController
 from rendering.scene_manager import SceneManager
 from ui import theme
 from ui.hud import HUD
-from ui.layout import compute_layout
+from ui.layout import compute_layout, fit_window_size
 from ui.status_panel import PropertiesPanel
 from ui.toolbar import Toolbar
 from ui.widgets import hexc
@@ -39,8 +39,16 @@ from voxel.voxel_materials import PALETTE
 
 PINCH_PRESETS = {"Low": (0.22, 0.38), "Normal": (0.30, 0.48), "High": (0.38, 0.58)}
 OVERLAY_STEPS = (("100%", 1.0), ("85%", 0.85), ("50%", 0.5), ("Off", 0.0))
+# Stabilisation = exponential smoothing rate of the cursor that drives drawing (lower = steadier, laggier)
+STABILISE_PRESETS = {"Off": 0.0, "Low": 24.0, "Medium": 14.0, "High": 7.0}
+DEPTH_MODES = (("hold", "Hold"), ("free", "Free"), ("off", "Off"))
 TOOL_ORDER = [Tool.CURSOR, Tool.DRAW, Tool.ERASER, Tool.ROTATE]
 TOOL_LABEL = {Tool.CURSOR: "Cursor", Tool.DRAW: "Draw", Tool.ERASER: "Eraser", Tool.ROTATE: "Rotate"}
+
+
+def _shorten(text: str, n: int) -> str:
+    """Clip ``text`` to ``n`` characters with an ellipsis (keeps the top-bar chips from overlapping)."""
+    return text if len(text) <= n else text[: n - 3].rstrip() + "..."
 
 
 class _Driver(Entity):
@@ -77,6 +85,7 @@ class VoxelGestureApp:
         self.ursina = Ursina(title=cfg.ui.title, size=(cfg.ui.window_width, cfg.ui.window_height),
                              borderless=False, development_mode=False, vsync=True)
         window.color = hexc(theme.BG)
+        self._fit_window_to_screen()
         for attr in ("exit_button", "fps_counter", "cog_button", "entity_counter", "collider_counter"):
             w = getattr(window, attr, None)
             if w is not None:
@@ -85,7 +94,8 @@ class VoxelGestureApp:
         window.title = cfg.ui.title
 
         self.engine = VoxelEngine(cfg.voxel.grid_half_extent, cfg.voxel.max_voxels, cfg.voxel.history_limit,
-                                  cfg.voxel.max_cells_per_update)
+                                  cfg.voxel.max_cells_per_update, cfg.voxel.brush_size, cfg.voxel.interpolation,
+                                  cfg.voxel.max_jump_cells)
         self.scene_ctl = SceneController(cfg.scene, cfg.voxel)
         self.scene = SceneManager(cfg, self.engine, self.scene_ctl)
         self.smoother = HandSmoother(cfg.tracking.smoothing, cfg.tracking.smoothing_min_cutoff,
@@ -123,12 +133,23 @@ class VoxelGestureApp:
         self._mouse_in_workspace = False
         self._mouse_primary = False
         self._was_primary = False
+        self.draw_state = "Idle"
         self.gesture_updates = 0     # number of tracking results the gesture controller has processed
 
         self._build_ui()
         self._start_pipeline()
         self._driver = _Driver(self)
         return self.ursina
+
+    def _fit_window_to_screen(self) -> None:
+        """Shrink the default window (keeping its aspect) when the desktop is smaller than it."""
+        mon = getattr(window, "main_monitor", None)
+        if not self.cfg.ui.fit_to_screen or mon is None:
+            return
+        w, h = self.cfg.ui.window_width, self.cfg.ui.window_height
+        size = fit_window_size(w, h, int(mon.width), int(mon.height))
+        if size != (w, h):
+            window.size = size
 
     def _build_ui(self) -> None:
         self.scene.set_layout(self.layout)
@@ -210,11 +231,11 @@ class VoxelGestureApp:
             res, self._rseq = self.tracking.slot.get_if_newer(self._rseq)
             if res is not None:
                 self._last_result, self._last_result_t = res, now
-                out = self.controller.update(res, now, self.cfg.scene.pivot_depth, 6.0)
+                out = self.controller.update(res, now, self.cfg.scene.pivot_depth, self._depth_range())
             elif now - self._last_result_t > self.cfg.gesture.tracking_loss_grace_s:
                 if self.controller.trackers["left"].gesture is not Gesture.NONE or \
                         self.controller.trackers["right"].gesture is not Gesture.NONE:
-                    out = self.controller.update(None, now, self.cfg.scene.pivot_depth, 6.0)   # stale -> loss
+                    out = self.controller.update(None, now, self.cfg.scene.pivot_depth, self._depth_range())   # stale -> loss
         if out is not None:
             self._on_gesture_output(out)
 
@@ -236,6 +257,10 @@ class VoxelGestureApp:
         if self._ui_dirty or now - self._last_ui > 0.1:
             self._refresh_ui()
             self._last_ui, self._ui_dirty = now, False
+
+    def _depth_range(self) -> float:
+        """Largest cursor depth offset (world units): the grid's own half depth, so the pen cannot leave the volume."""
+        return self.cfg.voxel.grid_half_extent * self.scene_ctl.transform.scale
 
     # ------------------------------------------------------------------ gestures
     def _on_gesture_output(self, out: ControllerOutput) -> None:
@@ -298,24 +323,32 @@ class VoxelGestureApp:
     def _update_cursor_and_edit(self, dt: float) -> None:
         target = None
         hand_active = self._hand_cursor_world is not None
+        out = self._out
+        hand_valid = hand_active and out.draw_hand_valid
         if hand_active:
             target = self._hand_cursor_world
         elif self._mouse_in_workspace:
             wu = mouse.x / self.layout.aspect + 0.5
             wv = 0.5 - mouse.y
             target = self.scene.window_uv_to_world(wu, wv, self.cfg.scene.pivot_depth + self._mouse_depth)
+        hz = self.cfg.scene.cursor_smoothing_hz
         if target is None:
             self._cursor_world = None
-        elif self._cursor_world is None:
+        elif self._cursor_world is None or hz <= 0:
             self._cursor_world = target.copy()
         else:
-            a = 1.0 - np.exp(-self.cfg.scene.cursor_smoothing_hz * dt)   # frame-rate independent smoothing
+            a = 1.0 - np.exp(-hz * dt)   # frame-rate independent smoothing
             self._cursor_world = self._cursor_world + a * (target - self._cursor_world)
 
         eng = self.engine
-        out = self._out
+        # A cursor that is only bridging a tracking dropout must never draw: hold the pen until the hand is back.
         hand_primary = hand_active and (out.drawing or out.erasing)
         primary = hand_primary or (not hand_active and self._mouse_primary)
+        drawable = primary and (hand_valid or not hand_active)
+        if hand_active and out.reacquired:
+            eng.break_path()                     # no line from where the hand vanished to where it reappeared
+            if self._cursor_world is not None and target is not None:
+                self._cursor_world = target.copy()   # and no visible cursor glide across the gap either
         if primary and not self._was_primary and target is not None:
             self._cursor_world = target.copy()    # first voxel lands exactly where the pinch happened
         self._was_primary = primary
@@ -327,6 +360,7 @@ class VoxelGestureApp:
                 mode = eng.tool
         show_mode = "erase" if (mode is Tool.ERASER or eng.tool is Tool.ERASER) else (
             "cursor" if eng.tool is Tool.CURSOR else "draw")
+        self.draw_state = self._compute_draw_state(primary, hand_active, hand_valid, mode)
 
         if self._cursor_world is None:
             self.scene.show_cursor(None, show_mode, False)
@@ -335,8 +369,8 @@ class VoxelGestureApp:
             return
         local = self.scene_ctl.transform.world_to_local(self._cursor_world)
         cell = eng.grid.snap(local)
-        self.scene.show_cursor(self._cursor_world, show_mode, primary)
-        self.scene.show_preview(cell if eng.tool is not Tool.ROTATE else None, show_mode)
+        self.scene.show_cursor(self._cursor_world, show_mode, primary and drawable, valid=(hand_valid or not hand_active))
+        self.scene.show_preview(cell if eng.tool is not Tool.ROTATE else None, show_mode, eng.brush_size)
 
         if mode is None:
             self._end_stroke()
@@ -345,8 +379,23 @@ class VoxelGestureApp:
             self._end_stroke()
             eng.begin_stroke()
             self._stroke_mode = mode
-        if eng.stroke_to(local, mode):
+        if drawable and eng.stroke_to(local, mode):
             self._ui_dirty = True
+
+    def _compute_draw_state(self, primary: bool, hand_active: bool, hand_valid: bool, mode) -> str:
+        if self._out.rotating:
+            return "Rotating"
+        if primary and hand_active and not hand_valid:
+            return "Hand lost"
+        if primary and mode is Tool.ERASER:
+            return "Erasing"
+        if primary and mode is Tool.CURSOR:
+            return "Painting"
+        if primary and mode is Tool.DRAW:
+            return "Drawing"
+        if hand_active or self._mouse_in_workspace_safe():
+            return "Ready"
+        return "Idle"
 
     def _end_stroke(self) -> None:
         if self._stroke_mode is not None or self.engine.stroke_active:
@@ -375,7 +424,8 @@ class VoxelGestureApp:
                         "e": lambda: self.set_tool(Tool.ERASER, True), "r": lambda: self.set_tool(Tool.ROTATE, True),
                         "g": self.toggle_grid, "p": self.toggle_properties, "h": self.toggle_skeleton,
                         "f": self.cycle_overlay, "c": self.recenter_depth, "x": self.clear_scene,
-                        "home": self.reset_view, "0": self.reset_view}
+                        "home": self.reset_view, "0": self.reset_view, "[": lambda: self.change_brush(-1),
+                        "]": lambda: self.change_brush(1), "u": self.toggle_guides}
             fn = handlers.get(key)
             if fn:
                 fn()
@@ -464,10 +514,58 @@ class VoxelGestureApp:
                 return n
         return "Custom"
 
-    def toggle_depth(self) -> None:
+    def cycle_depth_mode(self) -> None:
+        """Hold (depth frozen while a stroke is drawn) -> Free (follows the hand) -> Off (hand size ignored)."""
         g = self.cfg.gesture
-        g.depth_from_hand_size = not g.depth_from_hand_size
+        cur = g.depth_mode if g.depth_from_hand_size else "off"
+        keys = [k for k, _ in DEPTH_MODES]
+        nxt = keys[(keys.index(cur) + 1) % len(keys)] if cur in keys else "hold"
+        g.depth_mode = nxt
+        g.depth_from_hand_size = nxt != "off"
         self.controller.recenter_depth()
+        self._ui_dirty = True
+
+    toggle_depth = cycle_depth_mode      # the old name still works
+
+    def _depth_mode_name(self) -> str:
+        g = self.cfg.gesture
+        key = g.depth_mode if g.depth_from_hand_size else "off"
+        return dict(DEPTH_MODES).get(key, "Hold")
+
+    def change_brush(self, direction: int) -> None:
+        self._end_stroke()
+        n = self.engine.set_brush(self.engine.brush_size + direction, self.cfg.voxel.brush_max)
+        self.hud.toast(f"Brush size: {n}")
+        self._ui_dirty = True
+
+    def cycle_stabilise(self) -> None:
+        names = list(STABILISE_PRESETS)
+        cur = self._stabilise_name()
+        nxt = names[(names.index(cur) + 1) % len(names)] if cur in names else "Medium"
+        self.cfg.scene.cursor_smoothing_hz = STABILISE_PRESETS[nxt]
+        self.hud.toast(f"Stabilisation: {nxt}")
+        self._ui_dirty = True
+
+    def _stabilise_name(self) -> str:
+        hz = self.cfg.scene.cursor_smoothing_hz
+        for n, v in STABILISE_PRESETS.items():
+            if abs(hz - v) < 1e-6:
+                return n
+        return "Custom"
+
+    def toggle_interpolation(self) -> None:
+        e = self.engine
+        e.interpolation = "off" if e.interpolation == "connected" else "connected"
+        self.cfg.voxel.interpolation = e.interpolation
+        e.break_path()
+        self._ui_dirty = True
+
+    def toggle_guides(self) -> None:
+        self.scene.show_guides_enabled = not self.scene.show_guides_enabled
+        self.cfg.scene.show_guides = self.scene.show_guides_enabled
+        self.scene._guide_key = None
+        if not self.scene.show_guides_enabled:
+            self.scene.guides.visible = False
         self._ui_dirty = True
 
     def recenter_depth(self) -> None:
@@ -511,7 +609,7 @@ class VoxelGestureApp:
             st = cam.status
             if st is CaptureStatus.RUNNING:
                 w, h = cam.frame_size
-                level, text = "ok", f"{cam.description}  {w}x{h}  {cam.fps:.0f} fps"
+                level, text = "ok", f"{_shorten(cam.description, 20)}  {w}x{h}  {cam.fps:.0f} fps"
             elif st in (CaptureStatus.CONNECTING, CaptureStatus.IDLE):
                 level, text = "warn", "Camera connecting"
             elif st is CaptureStatus.RECONNECTING:
@@ -557,7 +655,11 @@ class VoxelGestureApp:
             "voxel_size": self.scene_ctl.transform.voxel_size, "zoom": self.scene_ctl.transform.zoom,
             "overlay_text": OVERLAY_STEPS[self.overlay_idx][0], "skeleton": self.skeleton,
             "smoothing": self.cfg.tracking.smoothing, "sensitivity": self._sensitivity_name(),
-            "depth_on": g.depth_from_hand_size, "draw_hand_text": self._draw_hand_name(),
+            "depth_on": g.depth_from_hand_size, "depth_text": self._depth_mode_name(),
+            "brush": eng.brush_size, "stabilise": self._stabilise_name(),
+            "interpolation": "Connected" if eng.interpolation == "connected" else "Off",
+            "guides": self.scene.show_guides_enabled, "draw_state": self.draw_state,
+            "draw_hand_text": self._draw_hand_name(),
             "clear_pending": bool(self._clear_until),
             "camera_level": level, "camera_text": text, "hands": hands,
             "hands_text": f"{hands} hand{'s' if hands != 1 else ''}" if hands else "No hands",

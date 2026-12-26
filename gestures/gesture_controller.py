@@ -8,7 +8,7 @@ from typing import Dict, List, Optional, Tuple
 import numpy as np
 
 from config import GestureConfig
-from core.geometry import depth_from_scale
+from core.geometry import DepthFilter, depth_from_scale
 from core.types import TrackingResult
 from gestures.gesture_state import Gesture, HandGestureTracker, HandState
 from vision import gesture_recognizer as recog
@@ -46,6 +46,12 @@ class ControllerOutput:
     states: Dict[str, HandState] = field(default_factory=dict)
     hands_visible: int = 0
     hand_size: float = 0.0
+    # False while the drawing hand is not actually being tracked (cursor_uv then only *bridges* a dropout,
+    # so nothing may be drawn from it).  ``reacquired`` is True on the first valid update after a dropout:
+    # the pen must restart there instead of drawing a line from where the hand disappeared.
+    draw_hand_valid: bool = False
+    reacquired: bool = False
+    depth_held: bool = False          # depth is frozen for the stroke in progress
 
 
 class GestureController:
@@ -60,6 +66,9 @@ class GestureController:
         self._fired_this_hold = {"left": False, "right": False}
         self._cursor_uv: Optional[Tuple[float, float]] = None
         self.draw_hand, self.rotate_hand = draw_hand, rotate_hand
+        self._depth = DepthFilter(cfg.depth_deadband, cfg.depth_smoothing_hz)
+        self._held_depth: Optional[float] = None
+        self._draw_missing = False
 
     # -- public helpers -------------------------------------------------------
     def reset(self) -> None:
@@ -71,10 +80,15 @@ class GestureController:
         self._rotate_prev = None
         self._cursor_uv = None
         self._fired_this_hold = {"left": False, "right": False}
+        self._depth.reset()
+        self._held_depth = None
+        self._draw_missing = False
 
     def recenter_depth(self) -> None:
         """Use the right hand's *next* apparent size as the depth reference."""
         self._ref_scale = None
+        self._depth.reset()
+        self._held_depth = None
 
     def action_for(self, hand: str, gesture: Gesture) -> Action:
         g = Gesture.POINT if gesture is Gesture.UNKNOWN else gesture
@@ -107,6 +121,10 @@ class GestureController:
             out.states[label] = state
             if feats is not None:
                 out.hands_visible += 1
+            if label == self.draw_hand:
+                out.draw_hand_valid = feats is not None
+                out.reacquired = feats is not None and self._draw_missing
+                self._draw_missing = feats is None
             self._apply(label, state, feats, lm_img, aspect, out, now, pivot_depth, half_range)
         if out.cursor_uv is None and out.states[self.draw_hand].gesture is not Gesture.NONE:
             out.cursor_uv = self._cursor_uv   # bridging a short dropout: hold the last position
@@ -133,11 +151,24 @@ class GestureController:
                 self._cursor_uv = (x / aspect, y)
                 out.cursor_uv = self._cursor_uv
                 out.hand_size = feats.palm_size
-                if self.cfg.depth_from_hand_size:
+                mode = self.cfg.depth_mode
+                if self.cfg.depth_from_hand_size and mode != "off":
                     if self._ref_scale is None:
                         self._ref_scale = feats.palm_size
-                    out.depth_offset = depth_from_scale(
-                        feats.palm_size, self._ref_scale, pivot_depth, self.cfg.depth_gain, half_range)
+                    raw = depth_from_scale(feats.palm_size, self._ref_scale, pivot_depth, self.cfg.depth_gain, half_range)
+                    self._depth.deadband = self.cfg.depth_deadband * pivot_depth * self.cfg.depth_gain
+                    self._depth.smoothing_hz = self.cfg.depth_smoothing_hz
+                    depth = self._depth.update(raw, now)
+                    if mode == "hold" and action in (Action.DRAW, Action.ERASE):
+                        if self._held_depth is None:
+                            self._held_depth = depth          # depth at the moment the stroke began
+                        depth = self._held_depth
+                        out.depth_held = True
+                    else:
+                        self._held_depth = None
+                    out.depth_offset = depth
+            if action not in (Action.DRAW, Action.ERASE):
+                self._held_depth = None
             if action is Action.DRAW:   # held through short dropouts (grace period)
                 out.drawing = True
             elif action is Action.ERASE and state.held_s >= self.cfg.fist_hold_s:

@@ -25,98 +25,77 @@ class PropertiesPanel:
         rect_entity(g, (x0, y0, x0 + 0.0008, y1), hexc(theme.BORDER), z=0.4)
         L, R = x0 + 0.016, x1 - 0.016
         W = R - L
-        y = y1 - 0.024
+        y = y1 - 0.022
+        PITCH, BH = 0.033, 0.028       # row pitch and control height (window height = 1)
 
         def header(text):
             nonlocal y
             label(g, text, L, y, theme.FONT_SMALL, theme.TEXT_FAINT)
-            y -= 0.03
+            y -= 0.025
 
-        def row(name, widget_factory):
+        def row(name, make, tip=None):
             nonlocal y
             label(g, name, L, y, theme.FONT_SMALL, theme.TEXT_MUTED)
-            widget_factory(y)
-            y -= 0.036
+            make(y)
+            y -= PITCH
 
-        # ---- colour
+        def sep():
+            nonlocal y
+            divider(g, L, R, y + 0.010)
+            y -= 0.012
+
+        def btn(key, cb, text=""):
+            return lambda yy: c.__setitem__(key, TextButton(g, text, R - 0.0525, yy, 0.105, BH, cb))
+
+        def stepper(key, minus, plus):
+            return lambda yy: c.__setitem__(key, Stepper(g, R - 0.105, yy, 0.105, minus, plus))
+
+        # ---- colour: 9 swatches in two rows
         header("COLOR")
-        sw_w, sw_h, gap = (W - 2 * 0.008) / 3, 0.034, 0.008
+        cols, gap = 5, 0.006
+        sw_w, sw_h = (W - (cols - 1) * gap) / cols, 0.03
         for i, (name, rgb) in enumerate(PALETTE):
-            cx = L + sw_w / 2 + (i % 3) * (sw_w + gap)
-            cy = y - (i // 3) * (sw_h + gap)
+            cx = L + sw_w / 2 + (i % cols) * (sw_w + gap)
+            cy = y - (i // cols) * (sw_h + gap)
             self.swatches.append(Swatch(g, rgb, i + 1, cx, cy, sw_w, sw_h, lambda i=i: self.ctl.set_color(i),
                                         f"{name} ({i + 1})"))
-        y -= 3 * (sw_h + gap) - 0.002
+        y -= 2 * (sw_h + gap) - 0.004
         c["color_name"] = label(g, "", L, y, theme.FONT_SMALL, theme.TEXT)
-        y -= 0.026
-        divider(g, L, R, y + 0.012)
-        y -= 0.012
-        # ---- voxel / grid
-        header("VOXEL AND GRID")
-        c["size"] = None
-
-        def size_w(yy):
-            c["size"] = Stepper(g, R - 0.105, yy, 0.105, lambda: self.ctl.change_voxel_size(-1), lambda: self.ctl.change_voxel_size(1))
-        row("Size", size_w)
-
-        def grid_w(yy):
-            c["grid"] = TextButton(g, "", R - 0.0525, yy, 0.105, 0.03, self.ctl.toggle_grid)
-        row("Grid", grid_w)
-        c["extent"] = label(g, "", L, y, theme.FONT_SMALL, theme.TEXT_FAINT)
-        y -= 0.026
-        divider(g, L, R, y + 0.012)
-        y -= 0.012
+        y -= 0.024
+        sep()
+        # ---- drawing
+        header("DRAWING")
+        row("Brush", stepper("brush", lambda: self.ctl.change_brush(-1), lambda: self.ctl.change_brush(1)))
+        row("Voxel size", stepper("size", lambda: self.ctl.change_voxel_size(-1), lambda: self.ctl.change_voxel_size(1)))
+        row("Stabilise", btn("stabilise", self.ctl.cycle_stabilise))
+        row("Interpolate", btn("interp", self.ctl.toggle_interpolation))
+        row("Guides", btn("guides", self.ctl.toggle_guides))
+        sep()
         # ---- view
         header("VIEW")
-
-        def zoom_w(yy):
-            c["zoom"] = Stepper(g, R - 0.105, yy, 0.105, lambda: self.ctl.zoom(-1), lambda: self.ctl.zoom(1))
-        row("Zoom", zoom_w)
-
-        def overlay_w(yy):
-            c["overlay"] = TextButton(g, "", R - 0.0525, yy, 0.105, 0.03, self.ctl.cycle_overlay)
-        row("Feed", overlay_w)
-
-        def skel_w(yy):
-            c["skeleton"] = TextButton(g, "", R - 0.0525, yy, 0.105, 0.03, self.ctl.toggle_skeleton)
-        row("Skeleton", skel_w)
-
-        def reset_w(yy):
-            c["reset"] = TextButton(g, "Reset", R - 0.0525, yy, 0.105, 0.03, self.ctl.reset_view)
-        row("View", reset_w)
-        divider(g, L, R, y + 0.014)
-        y -= 0.010
+        c["extent"] = label(g, "", R, y + 0.025, theme.FONT_SMALL, theme.TEXT_FAINT, "right")
+        row("Grid", btn("grid", self.ctl.toggle_grid))
+        row("Zoom", stepper("zoom", lambda: self.ctl.zoom(-1), lambda: self.ctl.zoom(1)))
+        row("Feed", btn("overlay", self.ctl.cycle_overlay))
+        row("Skeleton", btn("skeleton", self.ctl.toggle_skeleton))
+        row("View", btn("reset", self.ctl.reset_view, "Reset"))
+        sep()
         # ---- gestures
         header("GESTURES")
-
-        def smooth_w(yy):
-            c["smooth"] = TextButton(g, "", R - 0.0525, yy, 0.105, 0.03, self.ctl.toggle_smoothing)
-        row("Smoothing", smooth_w)
-
-        def sens_w(yy):
-            c["sens"] = TextButton(g, "", R - 0.0525, yy, 0.105, 0.03, self.ctl.cycle_sensitivity)
-        row("Pinch", sens_w)
-
-        def depth_w(yy):
-            c["depth"] = TextButton(g, "", R - 0.0525, yy, 0.105, 0.03, self.ctl.toggle_depth)
-        row("Depth", depth_w)
-
-        def recenter_w(yy):
-            c["recenter"] = TextButton(g, "Recenter", R - 0.0525, yy, 0.105, 0.03, self.ctl.recenter_depth)
-        row("Origin", recenter_w)
-
-        def hand_w(yy):
-            c["handed"] = TextButton(g, "", R - 0.0525, yy, 0.105, 0.03, self.ctl.swap_hands)
-        row("Draw hand", hand_w)
-        divider(g, L, R, y + 0.014)
-        y -= 0.010
+        row("Smoothing", btn("smooth", self.ctl.toggle_smoothing))
+        row("Pinch", btn("sens", self.ctl.cycle_sensitivity))
+        row("Depth", btn("depth", self.ctl.cycle_depth_mode))
+        row("Origin", btn("recenter", self.ctl.recenter_depth, "Recenter"))
+        row("Draw hand", btn("handed", self.ctl.swap_hands))
+        sep()
         # ---- scene
         header("SCENE")
         c["count"] = label(g, "", L, y, theme.FONT, theme.TEXT)
-        y -= 0.028
+        y -= 0.026
         c["history"] = label(g, "", L, y, theme.FONT_SMALL, theme.TEXT_MUTED)
-        y -= 0.036
-        c["clear"] = TextButton(g, "Clear scene", L + W / 2, y, W, 0.03, self.ctl.clear_scene)
+        y -= 0.032
+        c["clear"] = TextButton(g, "Clear scene", L + W / 2, y, W, BH, self.ctl.clear_scene)
+        self.bottom_y = y - BH / 2          # lowest used y (tests assert the panel does not overflow)
         self.refresh(self.ctl.snapshot())
 
     def refresh(self, s: dict) -> None:
@@ -127,14 +106,18 @@ class PropertiesPanel:
             sw.set_selected(i == s["color_index"])
         c["color_name"].text = f"{PALETTE[s['color_index']][0]}"
         c["size"].set(f"{s['voxel_size']:.2f}")
+        c["brush"].set(f"{s['brush']}")
+        c["stabilise"].set(s["stabilise"])
+        c["interp"].set(s["interpolation"], selected=s["interpolation"] == "Connected")
+        c["guides"].set("On" if s["guides"] else "Off", selected=s["guides"])
         c["grid"].set("Visible" if s["grid_visible"] else "Hidden", selected=s["grid_visible"])
-        c["extent"].text = f"{s['grid_cells']} cells per axis, snapped"
+        c["extent"].text = f"{s['grid_cells']} cells / axis"
         c["zoom"].set(f"{s['zoom'] * 100:.0f}%")
         c["overlay"].set(s["overlay_text"], selected=s["overlay_text"] != "Off")
         c["skeleton"].set("On" if s["skeleton"] else "Off", selected=s["skeleton"])
         c["smooth"].set("On" if s["smoothing"] else "Off", selected=s["smoothing"])
         c["sens"].set(s["sensitivity"])
-        c["depth"].set("On" if s["depth_on"] else "Off", selected=s["depth_on"])
+        c["depth"].set(s["depth_text"], selected=s["depth_on"])
         c["handed"].set(s["draw_hand_text"])
         c["count"].text = f"{s['voxel_count']:,} / {s['max_voxels']:,} voxels"
         c["history"].text = f"Undo {s['undo_steps']}   Redo {s['redo_steps']}"
